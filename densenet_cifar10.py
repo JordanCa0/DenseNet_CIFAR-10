@@ -139,80 +139,55 @@ class DenseNetFeatureExtractor:
         
         return features, labels
 
-def create_cifar10_subset(num_samples_per_class=100):
-    """
-    Create a subset of CIFAR-10 with specified number of samples per class
-    
-    Args:
-        num_samples_per_class: Number of samples to take from each class
-        
-    Returns:
-        train_subset: Subset of training data
-        test_subset: Subset of test data
-        class_names: List of class names
-    """
+def create_cifar10_subset(num_samples_per_class=100, root='./data', seed=42):
     print("⏱️  Creating CIFAR-10 subset...")
-    start_time = time.time()
-    
-    # CIFAR-10 preprocessing
-    # Note: We use ImageNet normalization since we're using pre-trained weights
+    t0 = time.time()
+
+    rng = np.random.default_rng(seed)
+
+    # Define transform (used only when samples are actually loaded by the DataLoader)
     transform = transforms.Compose([
-        transforms.Resize((224, 224)),  # Resize to ImageNet input size
+        transforms.Resize((224, 224)),
         transforms.ToTensor(),
-        transforms.Normalize(mean=[0.485, 0.456, 0.406], 
-                           std=[0.229, 0.224, 0.225])  # ImageNet normalization
+        transforms.Normalize(mean=[0.485, 0.456, 0.406],
+                             std=[0.229, 0.224, 0.225]),
     ])
-    
-    # Load CIFAR-10 dataset
-    download_start = time.time()
-    train_dataset = torchvision.datasets.CIFAR10(
-        root='./data', train=True, download=True, transform=transform
-    )
-    
-    test_dataset = torchvision.datasets.CIFAR10(
-        root='./data', train=False, download=True, transform=transform
-    )
-    download_time = time.time() - download_start
-    print(f"   Dataset download/loading took: {download_time:.2f} seconds")
-    
-    # CIFAR-10 class names
-    class_names = ['airplane', 'automobile', 'bird', 'cat', 'deer', 
-                   'dog', 'frog', 'horse', 'ship', 'truck']
-    
-    # Create subset indices for training data
-    subset_start = time.time()
-    train_indices = []
-    for class_idx in range(10):  # 10 classes in CIFAR-10
-        # Find all indices for this class
-        class_indices = [i for i, (_, label) in enumerate(train_dataset) 
-                        if label == class_idx]
-        # Randomly sample the specified number
-        selected = random.sample(class_indices, 
-                               min(num_samples_per_class, len(class_indices)))
-        train_indices.extend(selected)
-    
-    # Create subset indices for test data (smaller subset for demo)
-    test_indices = []
-    for class_idx in range(10):
-        class_indices = [i for i, (_, label) in enumerate(test_dataset) 
-                        if label == class_idx]
-        selected = random.sample(class_indices, 
-                               min(20, len(class_indices)))  # 20 per class for test
-        test_indices.extend(selected)
-    
-    # Create subsets
-    train_subset = Subset(train_dataset, train_indices)
-    test_subset = Subset(test_dataset, test_indices)
-    
-    subset_time = time.time() - subset_start
-    total_time = time.time() - start_time
-    
-    print(f"   Subset creation took: {subset_time:.3f} seconds")
+
+    # Load datasets (download if not present; cheap when cached)
+    d0 = time.time()
+    train_dataset = torchvision.datasets.CIFAR10(root=root, train=True, download=True, transform=transform)
+    test_dataset  = torchvision.datasets.CIFAR10(root=root, train=False, download=True, transform=transform)
+    print(f"   Dataset download/loading took: {time.time()-d0:.2f} seconds")
+
+    # Use targets (label array) instead of enumerating items
+    train_targets = np.array(train_dataset.targets)
+    test_targets  = np.array(test_dataset.targets)
+
+    train_indices = np.concatenate([
+        rng.choice(np.where(train_targets == c)[0],
+                   size=min(num_samples_per_class, (train_targets == c).sum()),
+                   replace=False)
+        for c in range(10)
+    ])
+
+    test_indices = np.concatenate([
+        rng.choice(np.where(test_targets == c)[0],
+                   size=min(20, (test_targets == c).sum()),
+                   replace=False)
+        for c in range(10)
+    ])
+
+    train_subset = Subset(train_dataset, train_indices.tolist())
+    test_subset  = Subset(test_dataset,  test_indices.tolist())
+
+    print(f"   Subset creation took: {time.time()-d0:.2f} seconds total")
     print(f"Created training subset with {len(train_subset)} samples")
     print(f"Created test subset with {len(test_subset)} samples")
-    print(f"✅ Dataset preparation completed in: {total_time:.2f} seconds\n")
-    
+    print(f"✅ Dataset preparation completed in: {time.time()-t0:.2f} seconds\n")
+
+    class_names = ['airplane','automobile','bird','cat','deer','dog','frog','horse','ship','truck']
     return train_subset, test_subset, class_names
+
 
 def visualize_features(features, labels, class_names, method='pca', save_path='./plots'):
     """
@@ -283,47 +258,130 @@ def visualize_features(features, labels, class_names, method='pca', save_path='.
     
     return filepath  # Return the saved file path
 
+def save_features_to_csv(features, labels, class_names, filename_prefix, save_path='./features'):
+    """
+    Save extracted features and labels to CSV files
+    
+    Args:
+        features: Feature vectors (numpy array)
+        labels: Corresponding labels (numpy array)
+        class_names: List of class names
+        filename_prefix: Prefix for the filename (e.g., 'train', 'test')
+        save_path: Directory to save the CSV files
+    
+    Returns:
+        dict: Paths to saved files
+    """
+    print(f"⏱️  Saving {filename_prefix} features to CSV...")
+    start_time = time.time()
+    
+    # Create save directory if it doesn't exist
+    import os
+    import pandas as pd
+    os.makedirs(save_path, exist_ok=True)
+    
+    # Create timestamp for unique filenames
+    timestamp = time.strftime("%Y%m%d_%H%M%S")
+    
+    # Prepare the data
+    # Convert labels to class names for better readability
+    label_names = [class_names[label] for label in labels]
+    
+    # Create feature column names
+    feature_cols = [f'feature_{i:04d}' for i in range(features.shape[1])]
+    
+    # Method 1: Save features with metadata in one file
+    combined_filename = f"{filename_prefix}_features_with_labels_{timestamp}.csv"
+    combined_filepath = os.path.join(save_path, combined_filename)
+    
+    # Create DataFrame with features and labels
+    feature_df = pd.DataFrame(features, columns=feature_cols)
+    feature_df['label_index'] = labels
+    feature_df['label_name'] = label_names
+    feature_df['sample_id'] = range(len(features))
+    
+    # Reorder columns to put metadata first
+    cols = ['sample_id', 'label_index', 'label_name'] + feature_cols
+    feature_df = feature_df[cols]
+    
+    # Save combined file
+    feature_df.to_csv(combined_filepath, index=False)
+    
+    # Method 2: Save features only (for easy loading into ML algorithms)
+    features_only_filename = f"{filename_prefix}_features_only_{timestamp}.csv"
+    features_only_filepath = os.path.join(save_path, features_only_filename)
+    
+    features_only_df = pd.DataFrame(features, columns=feature_cols)
+    features_only_df.to_csv(features_only_filepath, index=False)
+    
+    # Method 3: Save labels separately
+    labels_filename = f"{filename_prefix}_labels_{timestamp}.csv"
+    labels_filepath = os.path.join(save_path, labels_filename)
+    
+    labels_df = pd.DataFrame({
+        'sample_id': range(len(labels)),
+        'label_index': labels,
+        'label_name': label_names
+    })
+    labels_df.to_csv(labels_filepath, index=False)
+    
+    # Calculate file sizes
+    combined_size = os.path.getsize(combined_filepath) / (1024 * 1024)  # MB
+    features_size = os.path.getsize(features_only_filepath) / (1024 * 1024)  # MB
+    labels_size = os.path.getsize(labels_filepath) / (1024 * 1024)  # MB
+    
+    save_time = time.time() - start_time
+    
+    print(f"   Combined file saved: {combined_filepath} ({combined_size:.2f} MB)")
+    print(f"   Features file saved: {features_only_filepath} ({features_size:.2f} MB)")
+    print(f"   Labels file saved:   {labels_filepath} ({labels_size:.2f} MB)")
+    print(f"✅ Feature saving completed in: {save_time:.3f} seconds\n")
+    
+    return {
+        'combined': combined_filepath,
+        'features_only': features_only_filepath,
+        'labels': labels_filepath,
+        'info': {
+            'num_samples': len(features),
+            'num_features': features.shape[1],
+            'file_sizes_mb': {
+                'combined': combined_size,
+                'features_only': features_size,
+                'labels': labels_size
+            }
+        }
+    }
 def analyze_features(features, labels, class_names):
     """
     Perform basic analysis of extracted features
     """
     print("⏱️  Analyzing extracted features...")
     start_time = time.time()
-    
+
     print("\n=== Feature Analysis ===")
     print(f"Feature shape: {features.shape}")
     print(f"Feature mean: {np.mean(features):.4f}")
     print(f"Feature std: {np.std(features):.4f}")
     print(f"Feature range: [{np.min(features):.4f}, {np.max(features):.4f}]")
-    
-    # Calculate inter-class distances
-    distance_start = time.time()
-    class_means = []
-    for i in range(10):
-        class_features = features[labels == i]
-        class_mean = np.mean(class_features, axis=0)
-        class_means.append(class_mean)
-    
-    class_means = np.array(class_means)
-    
-    # Calculate pairwise distances between class means
+
+    # class means (10 CIFAR-10 classes)
+    class_means = np.array([features[labels == i].mean(axis=0) for i in range(10)])
+
     from scipy.spatial.distance import pdist, squareform
     distances = squareform(pdist(class_means, metric='euclidean'))
-    distance_time = time.time() - distance_start
-    
-    print(f"\nMost similar classes:")
-    # Find most similar classes (excluding diagonal)
+
+    # most similar / dissimilar
     np.fill_diagonal(distances, np.inf)
-    min_idx = np.unravel_index(np.argmin(distances), distances.shape)
-    print(f"{class_names[min_idx[0]]} - {class_names[min_idx[1]]}: {distances[min_idx]:.4f}")
-    
-    print(f"\nMost dissimilar classes:")
-    max_idx = np.unravel_index(np.argmax(distances), distances.shape)
-    print(f"{class_names[max_idx[0]]} - {class_names[max_idx[1]]}: {distances[max_idx]:.4f}")
-    
+    i_min, j_min = np.unravel_index(np.argmin(distances), distances.shape)
+    print(f"\nMost similar classes: {class_names[i_min]} - {class_names[j_min]}: {distances[i_min, j_min]:.4f}")
+
+    np.fill_diagonal(distances, -np.inf)
+    i_max, j_max = np.unravel_index(np.argmax(distances), distances.shape)
+    print(f"Most dissimilar classes: {class_names[i_max]} - {class_names[j_max]}: {distances[i_max, j_max]:.4f}")
+
     total_time = time.time() - start_time
-    print(f"\n   Distance calculations took: {distance_time:.3f} seconds")
-    print(f"✅ Feature analysis completed in: {total_time:.2f} seconds\n")
+    print(f"\n✅ Feature analysis completed in: {total_time:.2f} seconds\n")
+
 
 def main():
     """
@@ -363,56 +421,77 @@ def main():
     test_features, test_labels = extractor.extract_features(test_loader)
     step5_time = time.time() - step5_start
     
-    # Step 6: Analyze features
-    print("📊 Step 6: Analyzing extracted features...")
+    # Step 6: Save features to CSV
+    print("💾 Step 6: Saving features to CSV files...")
     step6_start = time.time()
-    analyze_features(train_features, train_labels, class_names)
+    train_csv_paths = save_features_to_csv(train_features, train_labels, class_names, 'train')
+    test_csv_paths = save_features_to_csv(test_features, test_labels, class_names, 'test')
     step6_time = time.time() - step6_start
     
-    # Step 7: Visualize features
-    print("📈 Step 7: Visualizing features...")
+    # Step 7: Analyze features
+    print("📊 Step 7: Analyzing extracted features...")
     step7_start = time.time()
-    visualize_features(train_features, train_labels, class_names, method='pca')
+    analyze_features(train_features, train_labels, class_names)
     step7_time = time.time() - step7_start
-
+    
+    # Step 8: Visualize features
+    print("📈 Step 8: Visualizing features...")
+    step8_start = time.time()
+    plot_path = visualize_features(train_features, train_labels, class_names, method='pca')
+    step8_time = time.time() - step8_start
+    
+    # Optional: t-SNE visualization (takes longer)
+    # tsne_plot_path = visualize_features(train_features, train_labels, class_names, method='tsne')
+    
     # Overall timing summary
     overall_time = time.time() - overall_start
-
+    
     print("🎯 === TIMING SUMMARY ===")
     print(f"Step 1 - Dataset preparation:     {step1_time:.2f} seconds")
     print(f"Step 2 - DataLoader creation:     {step2_time:.3f} seconds")
     print(f"Step 3 - Model initialization:    {step3_time:.2f} seconds")
     print(f"Step 4 - Train feature extraction:{step4_time:.2f} seconds")
     print(f"Step 5 - Test feature extraction: {step5_time:.2f} seconds")
-    print(f"Step 6 - Feature analysis:        {step6_time:.2f} seconds")
-    print(f"Step 7 - Visualization:           {step7_time:.2f} seconds")
-    print("=" * 45)
+    print(f"Step 6 - Save features to CSV:    {step6_time:.2f} seconds")
+    print(f"Step 7 - Feature analysis:        {step7_time:.2f} seconds")
+    print(f"Step 8 - Visualization:           {step8_time:.2f} seconds")
+    print(f"{'='*45}")
     print(f"🏁 TOTAL EXECUTION TIME:          {overall_time:.2f} seconds")
-
+    
     # Performance insights
     images_per_second_train = len(train_subset) / step4_time
-    images_per_second_test  = len(test_subset) / step5_time
-    print("\n📈 PERFORMANCE METRICS:")
+    images_per_second_test = len(test_subset) / step5_time
+    print(f"\n📈 PERFORMANCE METRICS:")
     print(f"Training images processed:    {images_per_second_train:.1f} images/second")
     print(f"Test images processed:        {images_per_second_test:.1f} images/second")
+    print(f"Plot saved to:                {plot_path}")
+    print(f"Train CSV saved to:           {train_csv_paths['combined']}")
+    print(f"Test CSV saved to:            {test_csv_paths['combined']}")
+    
     print("\n🎉 === Feature extraction completed! ===")
-
+    
     # Return features for further use
     return {
         'train_features': train_features,
         'train_labels': train_labels,
-        'test_features':  test_features,
-        'test_labels':    test_labels,
-        'class_names':    class_names,
+        'test_features': test_features,
+        'test_labels': test_labels,
+        'class_names': class_names,
+        'csv_paths': {
+            'train': train_csv_paths,
+            'test': test_csv_paths
+        },
+        'plot_path': plot_path,
         'timing': {
-            'dataset_prep':      step1_time,
-            'dataloader':        step2_time,
-            'model_init':        step3_time,
-            'train_extraction':  step4_time,
-            'test_extraction':   step5_time,
-            'analysis':          step6_time,
-            'visualization':     step7_time,
-            'total':             overall_time
+            'dataset_prep': step1_time,
+            'dataloader': step2_time,
+            'model_init': step3_time,
+            'train_extraction': step4_time,
+            'test_extraction': step5_time,
+            'csv_saving': step6_time,
+            'analysis': step7_time,
+            'visualization': step8_time,
+            'total': overall_time
         }
     }
     
@@ -432,6 +511,6 @@ def main():
 
 if __name__ == "__main__":
     # Install required packages if not already installed
-    # pip install torch torchvision matplotlib scikit-learn scipy
+    # pip install torch torchvision matplotlib scikit-learn scipy pandas
     
     results = main()
